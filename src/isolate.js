@@ -6,7 +6,7 @@ const modeListeners = new Set()
 let installed = false
 let originalGetUserMedia = null
 let context = null
-let gateContext = null
+let originalConnect = null
 let current = null
 let pending = null
 let speaking = false
@@ -14,9 +14,6 @@ let modeReleaseAt = 0
 let configured = false
 let ingesting = false
 let gatedTrack = null
-let playbackWatch = false
-let playbackStream = null
-let playbackSource = null
 let playbackAnalyser = null
 let playbackBuf = null
 let playbackAttached = false
@@ -95,10 +92,14 @@ function playbackLevel(measured) {
 }
 
 function readRms(analyser, buffer) {
-  if (!analyser || !buffer) {
+  if (!analyser || !buffer || analyser.context?.state === 'closed') {
     return 0
   }
-  analyser.getFloatTimeDomainData(buffer)
+  try {
+    analyser.getFloatTimeDomainData(buffer)
+  } catch {
+    return 0
+  }
   let sum = 0
   for (let i = 0; i < buffer.length; i += 1) {
     sum += buffer[i] * buffer[i]
@@ -114,78 +115,59 @@ function disconnect(node) {
   }
 }
 
-function gateAudio() {
-  if (typeof window === 'undefined' || !window.AudioContext) {
-    return null
-  }
-  if (!gateContext || gateContext.state === 'closed') {
-    gateContext = new AudioContext()
-  }
-  gateContext.resume().catch(() => {})
-  return gateContext
-}
-
 function detachPlayback() {
-  disconnect(playbackSource)
-  playbackSource = null
+  disconnect(playbackAnalyser)
   playbackAnalyser = null
   playbackBuf = null
   playbackAttached = false
 }
 
-function attachPlaybackMeter() {
-  const audioContext = gateAudio()
-  if (!audioContext || !playbackStream) {
-    return
-  }
-  const tracks = playbackStream.getAudioTracks().filter((track) => track.readyState === 'live')
-  if (!tracks.length) {
+function rememberPlayback(node) {
+  if (!originalConnect || !node?.context || node.context.state === 'closed') {
     return
   }
   detachPlayback()
-  playbackSource = audioContext.createMediaStreamSource(new MediaStream(tracks))
-  playbackAnalyser = context.createAnalyser()
-  playbackAnalyser.fftSize = 1024
-  playbackAnalyser.smoothingTimeConstant = 0
-  playbackSource.connect(playbackAnalyser)
-  playbackBuf = new Float32Array(playbackAnalyser.fftSize)
-  playbackAttached = true
+  try {
+    const analyser = node.context.createAnalyser()
+    analyser.fftSize = 1024
+    analyser.smoothingTimeConstant = 0
+    originalConnect.call(node, analyser)
+    playbackAnalyser = analyser
+    playbackBuf = new Float32Array(analyser.fftSize)
+    playbackAttached = true
+  } catch {
+    playbackAttached = false
+  }
 }
 
-function installPlaybackWatch() {
-  if (playbackWatch || typeof HTMLMediaElement === 'undefined') {
+function installPlaybackTap() {
+  if (originalConnect || typeof AudioNode === 'undefined') {
     return
   }
-  const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject')
-  if (!desc?.set || !desc?.get) {
-    return
+  originalConnect = AudioNode.prototype.connect
+  AudioNode.prototype.connect = function connect(destination) {
+    const result = originalConnect.apply(this, arguments)
+    if (
+      typeof MediaStreamAudioDestinationNode !== 'undefined' &&
+      destination instanceof MediaStreamAudioDestinationNode &&
+      this.context &&
+      this.context !== context
+    ) {
+      rememberPlayback(this)
+    }
+    return result
   }
-  playbackWatch = true
-  Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
-    configurable: true,
-    enumerable: desc.enumerable,
-    get() {
-      return desc.get.call(this)
-    },
-    set(value) {
-      desc.set.call(this, value)
-      if (value instanceof MediaStream && value.getAudioTracks().length > 0) {
-        playbackStream = value
-        attachPlaybackMeter()
-      }
-    },
-  })
 }
 
 function applyGate(open) {
-  if (!gateGain || !gateContext || gateContext.state === 'closed') {
+  if (!gateGain || !context || context.state === 'closed') {
     return
   }
   if (open === gateOpen) {
     return
   }
   gateOpen = open
-  const now = gateContext.currentTime
+  const now = context.currentTime
   gateGain.gain.cancelScheduledValues(now)
   gateGain.gain.setTargetAtTime(open ? 1 : 0, now, 0.008)
 }
@@ -194,8 +176,8 @@ function tickUplink() {
   if (!gateGain) {
     return
   }
-  if (gateContext?.state === 'suspended') {
-    gateContext.resume().catch(() => {})
+  if (context?.state === 'suspended') {
+    context.resume().catch(() => {})
   }
   const stepped = stepUplink(uplinkState, {
     ingesting,
@@ -225,7 +207,7 @@ function stopMeter() {
 }
 
 function wrapTrack(track) {
-  const audioContext = gateAudio()
+  const audioContext = warmAudio()
   if (!audioContext) {
     return track
   }
@@ -247,7 +229,6 @@ function wrapTrack(track) {
   gateGain.connect(destination)
   uplinkState = createUplinkState()
   farOn = null
-  attachPlaybackMeter()
   startMeter()
   const output = destination.stream.getAudioTracks()[0]
   if (!output) {
@@ -377,7 +358,7 @@ export function installIsolation() {
   }
   installed = true
   configureOnce()
-  installPlaybackWatch()
+  installPlaybackTap()
   originalGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
   navigator.mediaDevices.getUserMedia = (constraints) => {
     if (!isElevenLabsCapture(constraints)) {
