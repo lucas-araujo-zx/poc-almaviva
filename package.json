@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "npm run models && vite build && node scripts/write-vercel-output.mjs",
     "preview": "vite preview",
-    "test": "node --test server/*.test.js src/isolate.test.js",
+    "test": "node --test server/*.test.js src/isolate.test.js src/uplink.test.js",
     "models": "alkove models public/alkove focus cue && cp node_modules/alkove/LICENSE node_modules/alkove/NOTICE public/alkove/"
   },
   "dependencies": {
